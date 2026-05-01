@@ -1,4 +1,4 @@
-use crate::branch::{alt, permutation};
+use crate::branch::{alt, permutation, permutation_separated};
 use crate::bytes::streaming::tag;
 use crate::error::ErrorKind;
 use crate::internal::{Err, IResult, Needed};
@@ -174,5 +174,35 @@ fn permutation_test() {
   );
 
   let e = &b"efgabc"[..];
+  assert_eq!(perm(e), Err(Err::Incomplete(Needed::new(1))));
+}
+
+#[test]
+fn permutation_separated_test() {
+  #[allow(clippy::type_complexity)]
+  fn perm(i: &[u8]) -> IResult<&[u8], (&[u8], &[u8], &[u8])> {
+    permutation_separated(tag(","), (tag("abcd"), tag("efg"), tag("hi"))).parse(i)
+  }
+
+  let expected = (&b"abcd"[..], &b"efg"[..], &b"hi"[..]);
+
+  let a = &b"abcd,efg,hi"[..];
+  assert_eq!(perm(a), Ok((&b""[..], expected)));
+  let b = &b"efg,abcd,hi"[..];
+  assert_eq!(perm(b), Ok((&b""[..], expected)));
+  let c = &b"hi,efg,abcd"[..];
+  assert_eq!(perm(c), Ok((&b""[..], expected)));
+  let c = &b"abcd,efg,himore"[..];
+  assert_eq!(perm(c), Ok((&b"more"[..], expected)));
+  let c = &b"abcd,efg,hi,more"[..];
+  assert_eq!(perm(c), Ok((&b",more"[..], expected)));
+
+  let d = &b"abcdefghi"[..];
+  assert_eq!(
+    perm(d),
+    Err(Err::Error(error_position!(&b"efghi"[..], ErrorKind::Tag)))
+  );
+
+  let e = &b"efg,abc"[..];
   assert_eq!(perm(e), Err(Err::Incomplete(Needed::new(1))));
 }

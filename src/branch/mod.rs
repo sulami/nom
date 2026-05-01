@@ -8,6 +8,7 @@ use core::marker::PhantomData;
 use crate::error::ErrorKind;
 use crate::error::ParseError;
 use crate::internal::{Err, Mode, Parser};
+use crate::OutputMode;
 
 /// Tests a list of parsers one by one until one succeeds.
 ///
@@ -93,6 +94,210 @@ pub fn permutation<I: Clone, E: ParseError<I>, List>(list: List) -> Permutation<
     e: PhantomData,
   }
 }
+
+/// Applies a list of parsers in any order, with a separator between each element.
+///
+/// Like [`permutation`], but requires a separator between each consecutive pair of
+/// parsed elements. The separator is consumed but its output is discarded.
+///
+/// Permutation will succeed if all of the child parsers succeeded.
+/// It takes as argument a separator parser and a tuple of parsers, and returns a
+/// tuple of the latter parser results.
+///
+/// ```rust
+/// # use nom::{Err, error::{Error, ErrorKind}, Needed, IResult, Parser};
+/// use nom::character::complete::{alpha1, digit1};
+/// use nom::bytes::complete::tag;
+/// use nom::branch::permutation_separated;
+/// # fn main() {
+/// fn parser(input: &str) -> IResult<&str, (&str, &str)> {
+///   permutation_separated(tag(","), (alpha1, digit1)).parse(input)
+/// }
+///
+/// // permutation_separated recognizes alphabetic characters then digits, separated by ","
+/// assert_eq!(parser("abc,123"), Ok(("", ("abc", "123"))));
+///
+/// // but also in inverse order
+/// assert_eq!(parser("123,abc"), Ok(("", ("abc", "123"))));
+///
+/// // it will fail if the separator is missing
+/// assert_eq!(parser("abc123"), Err(Err::Error(Error::new("123", ErrorKind::Tag))));
+///
+/// // it will fail if one of the parsers failed
+/// assert_eq!(parser("abc,;"), Err(Err::Error(Error::new(";", ErrorKind::Digit))));
+/// # }
+/// ```
+///
+/// The parsers are applied greedily: if there are multiple unapplied parsers
+/// that could parse the next slice of input, the first one is used.
+/// ```rust
+/// # use nom::{Err, error::{Error, ErrorKind}, IResult, Parser};
+/// use nom::branch::permutation;
+/// use nom::bytes::complete::tag;
+/// use nom::character::complete::{anychar, char};
+///
+/// fn parser(input: &str) -> IResult<&str, (char, char)> {
+///   permutation_separated(tag(","), (anychar, char('a'))).parse(input)
+/// }
+///
+/// // anychar parses 'b', then char('a') parses 'a'
+/// assert_eq!(parser("b,a"), Ok(("", ('b', 'a'))));
+///
+/// // anychar parses 'a', then char('a') fails on 'b',
+/// // even though char('a') followed by anychar would succeed
+/// assert_eq!(parser("a,b"), Err(Err::Error(Error::new("b", ErrorKind::Char))));
+/// ```
+pub fn permutation_separated<I: Clone, E: ParseError<I>, Sep, List>(
+  separator: Sep,
+  list: List,
+) -> PermutationSeparated<Sep, List, E> {
+  PermutationSeparated {
+    separator,
+    parser: list,
+    e: PhantomData,
+  }
+}
+
+/// Wrapping structure for the [permutation_separated] combinator implementation
+pub struct PermutationSeparated<Sep, T, Error> {
+  separator: Sep,
+  parser: T,
+  e: PhantomData<Error>,
+}
+
+macro_rules! permutation_sep_trait(
+  (
+    $name1:ident $ty1:ident $item1:ident
+    $name2:ident $ty2:ident $item2:ident
+    $($name3:ident $ty3:ident $item3:ident)*
+  ) => (
+    permutation_sep_trait!(__impl $name1 $ty1 $item1, $name2 $ty2 $item2; $($name3 $ty3 $item3)*);
+  );
+  (
+    __impl $($name:ident $ty:ident $item:ident),+;
+    $name1:ident $ty1:ident $item1:ident $($name2:ident $ty2:ident $item2:ident)*
+  ) => (
+    permutation_sep_trait_impl!($($name $ty $item),+);
+    permutation_sep_trait!(__impl $($name $ty $item),+ , $name1 $ty1 $item1; $($name2 $ty2 $item2)*);
+  );
+  (__impl $($name:ident $ty:ident $item:ident),+;) => (
+    permutation_sep_trait_impl!($($name $ty $item),+);
+  );
+);
+
+macro_rules! permutation_sep_trait_impl(
+  ($($name:ident $ty:ident $item:ident),+) => (
+    impl<
+      Input, Error, Sep, $($ty),+, $($name),+
+    > Parser<Input> for PermutationSeparated<Sep, ($($name),+), Error>
+    where
+      Input: Clone,
+      Error: ParseError<Input>,
+      Sep: Parser<Input, Error = Error>,
+      $($name: Parser<Input, Output = $ty, Error = Error>),+
+    {
+      type Output = ($($ty),+);
+      type Error = Error;
+
+      #[inline(always)]
+      fn process<OM: OutputMode>(
+        &mut self,
+        mut input: Input,
+      ) -> crate::PResult<OM, Input, Self::Output, Self::Error> {
+        let mut res = OM::Output::bind(|| ($(Option::<$ty>::None),+));
+        $(let mut $item = false;)+
+        let mut parsed_count: usize = 0;
+
+        loop {
+          // If all parsers are done, return success without consuming another separator
+          if $($item)&&+ {
+            return Ok((input, OM::Output::map(res, |res| {
+              match res {
+                ($(Some($item)),+) => ($($item),+),
+                _ => unreachable!(),
+              }
+            })));
+          }
+
+          // Consume separator between elements (not before the first one)
+          if parsed_count > 0 {
+            match self.separator.process::<OM>(input.clone()) {
+              Ok((i1, _)) => { input = i1; }
+              Err(Err::Failure(e)) => return Err(Err::Failure(e)),
+              Err(Err::Incomplete(e)) => return Err(Err::Incomplete(e)),
+              Err(Err::Error(e)) => return Err(Err::Error(OM::Error::map(e, |err| Error::append(input, ErrorKind::Permutation, err)))),
+            }
+          }
+
+          let mut err: Option<<OM::Error as Mode>::Output<Error>> = None;
+          permutation_sep_trait_inner!(0, self, input, res, err, parsed_count, $($item)+);
+
+          // If we reach here, every remaining parser errored on the current input
+          if let Some(err) = err {
+            return Err(Err::Error(OM::Error::map(err, |err| Error::append(input, ErrorKind::Permutation, err))));
+          }
+
+          // All parsers were applied
+          return Ok((input, OM::Output::map(res, |res| {
+            match res {
+              ($(Some($item)),+) => ($($item),+),
+              _ => unreachable!(),
+            }
+          })));
+        }
+      }
+    }
+  );
+);
+
+macro_rules! permutation_sep_trait_inner(
+  ($it:tt, $self:expr, $input:ident, $res:expr, $err:expr, $count:ident, $head:ident $($item:ident)*) => (
+    if !$head {
+      match $self.parser.$it.process::<OM>($input.clone()) {
+        Ok((i, o)) => {
+          $input = i;
+          $res = OM::Output::combine($res, o, |mut res, o| { res.$it = Some(o); res });
+          $head = true;
+          $count += 1;
+          continue;
+        }
+        Err(Err::Error(e)) => {
+          $err = Some(match $err {
+            None => e,
+            Some(err) => OM::Error::combine(err, e, |err, e| err.or(e))
+          });
+        }
+        Err(e) => return Err(e),
+      };
+    }
+    succ!($it, permutation_sep_trait_inner!($self, $input, $res, $err, $count, $($item)*));
+  );
+  ($it:tt, $self:expr, $input:ident, $res:expr, $err:expr, $count:ident,) => ();
+);
+
+permutation_sep_trait!(
+  FnA A a
+  FnB B b
+  FnC C c
+  FnD D d
+  FnE E e
+  FnF F f
+  FnG G g
+  FnH H h
+  FnI I i
+  FnJ J j
+  FnK K k
+  FnL L l
+  FnM M m
+  FnN N n
+  FnO O o
+  FnP P p
+  FnQ Q q
+  FnR R r
+  FnS S s
+  FnT T t
+  FnU U u
+);
 
 macro_rules! alt_trait(
   ($first:ident $second:ident $($id: ident)+) => (

@@ -28,6 +28,7 @@ Those are used to recognize the lowest level elements of your grammar, like, "he
 |---|---|---|---|---|
 | [alt](https://docs.rs/nom/latest/nom/branch/fn.alt.html) | `alt((tag("ab"), tag("cd")))` |  `"cdef"` | `Ok(("ef", "cd"))` |Try a list of parsers and return the result of the first successful one|
 | [permutation](https://docs.rs/nom/latest/nom/branch/fn.permutation.html) | `permutation((tag("ab"), tag("cd"), tag("12")))` | `"cd12abc"` | `Ok(("c", ("ab", "cd", "12"))` |Succeeds when all its child parser have succeeded, whatever the order|
+| [permutation_separated](https://docs.rs/nom/latest/nom/branch/fn.permutation_separated.html) | `permutation_separated(tag(","), (tag("ab"), tag("cd"), tag("12")))` | `"cd,12,abc"` | `Ok(("c", ("ab", "cd", "12"))` |Works like `permutation` but with a separator between the elements|
 
 ## Sequence combinators
 
